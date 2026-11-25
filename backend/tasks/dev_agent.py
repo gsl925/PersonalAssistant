@@ -31,9 +31,11 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import re
 import subprocess
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import httpx
@@ -42,9 +44,10 @@ from loguru import logger
 from backend.config import settings
 from backend.knowledge import crud
 from backend.knowledge.db import async_session_maker
+from backend.tasks import acceptance
 
 _DEFAULT_LOCAL_MODEL = "qwen3-coder:30b"
-_MAX_STEPS = 30
+_MAX_STEPS = 50  # includes the steps spent on acceptance-failure retries
 # Generous on purpose: a cold model swap on this machine (evicting whatever
 # else is currently loaded, e.g. qwen2.5-coder:32b, then loading
 # qwen3-coder:30b from disk) can itself take longer than a normal inference
@@ -53,7 +56,9 @@ _MAX_STEPS = 30
 # costs nothing since it only ever matters when something's actually slow/
 # stuck, same reasoning claude_wake.py's own timeout comment uses.
 _PER_CALL_TIMEOUT = 300.0
-_MAX_TASK_SECONDS = 1800.0  # 30 min — start conservative, this path is unproven
+_MAX_TASK_SECONDS = 2700.0  # 45 min: room for up to _MAX_ACCEPT_RETRIES rounds of fixes
+# How many times a failed acceptance run is handed back to the model to fix.
+_MAX_ACCEPT_RETRIES = 3
 _RUN_COMMAND_TIMEOUT = 60.0
 _CONFIDENCE_THRESHOLD = 0.6
 # Low temperature on purpose — drafting/self-testing code is a task where we
@@ -77,11 +82,112 @@ _SYSTEM_PROMPT = """你是在工廠做測試軟體開發的工程師（factory-t
 2. 主動提出替代方案（例如「寫容錯程式碼」vs.「要求上游先整理資料」這類權衡），不要只執行第一個想到的做法。
 3. 寫完之後，用 run_command 實際執行/測試你寫的東西，不要跳過自測就宣告完成。
 4. 如果任務context裡有給「範例輸入/範例輸出」，那就是正確性的 ground truth：自測時務必實際跑一次範例輸入，確認產出跟範例輸出一致，不一致就還沒做完，不能宣告完成。
-5. 完成後用一段純文字總結做了什麼（不要再呼叫任何工具）——這個總結後面會被另一個模型審查，所以要包含：改了哪些檔案、為什麼、自測結果是什麼（如果有範例輸入/輸出，要寫明自測是否對上）。
+5. 完成後用一段純文字總結做了什麼（**一律使用繁體中文**，不可出現簡體字）（不要再呼叫任何工具）——這個總結後面會被另一個模型審查，所以要包含：改了哪些檔案、為什麼、自測結果是什麼（如果有範例輸入/輸出，要寫明自測是否對上）。
 6. 如果需求裡有東西你判斷不出來、也沒辦法從資料裡驗證，就在最後的文字總結裡明確寫出「需要人類決定：...」，不要瞎猜硬做。
 7. 所有檔案路徑都相對於 factory-tools repo 根目錄；要讀參考資料時，路徑前面加 "ref:"（例如 "ref:some/sub/dir"）。
 8. 如果這次異動有實際寫入/修改 tools/ 底下的程式檔案，順手在同一個工具資料夾下建立或更新一份 SPEC.md（例如 tools/hello_check/SPEC.md）——用精簡的文字濃縮這個工具的用途、輸入、輸出、呼叫方式，讓不熟這個系統的人也能快速看懂，不需要另外寫 PRD/SDD 那種正式文件。
 """
+
+_DELIVERY_FORMATS = ("exe_bat", "powershell_bat", "bat_only")
+_INPUT_MODES = ("prompt", "config")
+
+# The launcher for exe+bat tools. chcp 65001 keeps Chinese text readable (the
+# .bat itself is saved as UTF-8 and the exe prints UTF-8). The exe sits next to
+# the .bat; during development, before any exe exists, it falls back to python.
+_BAT_HEAD = """@echo off
+chcp 65001 >nul
+setlocal
+rem ===== 現場可調整的設定（只改這一區，不要動下面的呼叫） =====
+rem 現場需要調的值才在這裡 set，並在下面的呼叫行用參數傳給程式，例如：
+rem set "THRESHOLD=10"    然後呼叫行的 %ARGS% 前面加上  --threshold %THRESHOLD%
+rem =============================================================
+set "ARGS=%*"
+"""
+_BAT_PROMPT = """set "INTERACTIVE="
+if "%~1"=="" (
+    set "INTERACTIVE=1"
+    set /p "ARGS=請輸入{prompt_hint}："
+)
+"""
+_BAT_CALL = """if exist "%~dp0{name}.exe" (
+    "%~dp0{name}.exe" %ARGS%
+) else (
+    python "%~dp0{name}.py" %ARGS%
+)
+set "RC=%errorlevel%"
+if defined INTERACTIVE pause
+exit /b %RC%
+"""
+
+
+def _delivery_rules(delivery_format: str, needs_gui: bool, input_modes: list[str] | None = None) -> str:
+    """Windows/production-line delivery rules appended to the system prompt.
+    The target PCs have no Python, no installer rights, and many copies, so the
+    deliverable must run from a plain folder copy."""
+    modes = set(input_modes or [])
+    common = (
+        "\n\n【交付規則（Windows 產線，一律遵守）】\n"
+        "A. 產線電腦沒有 Python、不能安裝任何東西，成品要整個資料夾複製過去就能跑。\n"
+        "B. 一個工具一個資料夾 tools/<name>/，裡面要有主程式、run_<name>.bat、SPEC.md。\n"
+        "C. 不要寫死路徑、不要寫死現場會變的值（路徑、門檻、檔名篩選等）。\n"
+        "D. 輸出結果印到 stdout，出錯時印到 stderr 並用非 0 的 exit code 結束。\n"
+        "E. 最後那段文字總結一律用繁體中文，不可出現簡體字。\n"
+    )
+    if delivery_format == "powershell_bat":
+        return common + (
+            "F. 本次交付形式：PowerShell + bat。主程式寫成 <name>.ps1，並且存成 UTF-8 with BOM"
+            "（write_file 寫出的檔案開頭要有 \\ufeff），否則 Windows PowerShell 5.1 會把中文讀成亂碼。\n"
+            "G. 只能用 Windows PowerShell 5.1 的語法：沒有 `&&`/`||`、沒有三元運算子 `?:`、沒有 `??`、沒有 `?.`。\n"
+            "H. bat 用這一行呼叫：powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0<name>.ps1\" %*\n"
+            "I. 自測一律透過 bat 執行，不要直接呼叫 .ps1。\n"
+        )
+    if delivery_format == "bat_only":
+        return common + (
+            "F. 本次交付形式：只有 bat。只能用 cmd 內建指令；注意 set /a 是 32 位元有號整數，"
+            "超過 2147483647 會溢位，需要大數運算就不適合只用 bat，請在總結寫「需要人類決定」。\n"
+        )
+
+    gui = (
+        "J. 這個工具需要圖形介面：用 Python 內建的 tkinter（不要用其他 GUI 套件）。\n"
+        if needs_gui
+        else "J. 不要做圖形介面，純命令列。\n"
+    )
+    if "prompt" in modes:
+        prompt_rule = (
+            "H. 本次使用者要求「雙擊 bat 時詢問輸入」：用下面含詢問區塊的樣板，"
+            "把 {prompt_hint} 換成要輸入的東西（例如「8 碼十六進位 SN」）。\n"
+        )
+        template = _BAT_HEAD + _BAT_PROMPT + _BAT_CALL
+    else:
+        prompt_rule = (
+            "H. 預設不詢問輸入（只靠命令列參數）。但如果任務明顯是「手動輸入一個值」，"
+            "可以在樣板的 set \"ARGS=%*\" 那行之後，插入這段詢問區塊（雙擊沒帶參數時才會詢問）：\n"
+            "```\n" + _BAT_PROMPT + "```\n"
+        )
+        template = _BAT_HEAD + _BAT_CALL
+    if "config" in modes:
+        config_rule = "I. 本次使用者要求「使用設定檔」：一定要提供 tools/<name>/settings.ini。\n"
+    else:
+        config_rule = "I. 只有確實有「現場會調整的值」才提供 tools/<name>/settings.ini，沒有就不要硬做。\n"
+    return common + (
+        "F. 本次交付形式：exe + bat。主程式寫成 Python（<name>.py），只能用標準函式庫，不要用需要 pip 安裝的套件"
+        "（exe 才會小、才不會缺相依）。打包成 exe 由系統在你結束後自動做，你不需要也不要執行 PyInstaller。\n"
+        "G. 輸入方式一律支援命令列參數（bat 用 %ARGS% 傳給主程式）；使用者把檔案或資料夾拖放到 bat 上時，"
+        "路徑就是第一個參數，所以要能處理含空白的路徑。bat 必須用下面這個樣板"
+        "（把 {name} 換成實際名稱）。樣板在 exe 存在時呼叫 exe，開發階段沒有 exe 時退回 python，"
+        "所以你自測時直接跑 bat 就行。自測一律「透過 bat」執行（不要直接 python xxx.py），"
+        "每一組範例輸入至少各跑一次，再加一個非法輸入確認會報錯並以非 0 exit code 結束。"
+        "輸入要嚴格驗證（例如用 re.fullmatch 限定格式），不合法就報錯，不要輸出看似合理的錯誤結果：\n"
+        "```\n" + template + "```\n"
+        + prompt_rule
+        + config_rule
+        + "   設定檔規則：settings.ini 與 bat 放同一個資料夾，UTF-8，用 configparser 讀（open 時指定 encoding='utf-8'），"
+        "每個設定都要有中文註解和預設值。找設定檔位置時，打包後用 sys.executable 的資料夾，開發階段用 __file__ 的資料夾："
+        "base = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent。"
+        "優先順序：命令列參數 > settings.ini > 程式內建預設。\n"
+        + gui
+    )
+
 
 _TOOLS_SCHEMA = [
     {
@@ -416,6 +522,12 @@ async def _run_agent_loop(
     result_format: str | None = None,
     keep_full_log: bool = True,
     additional_notes: str | None = None,
+    delivery_format: str = "exe_bat",
+    needs_gui: bool = False,
+    input_modes: list[str] | None = None,
+    base_description: str | None = None,
+    test_cases: list[dict] | None = None,
+    acceptance_gate: Callable[[_Sandbox], Awaitable[tuple[bool, str]]] | None = None,
 ) -> tuple[str, _Sandbox]:
     """Runs the tool-calling loop until the model finishes or a hard limit
     is hit. Returns (final_summary_text, sandbox) — raises on abort."""
@@ -423,7 +535,13 @@ async def _run_agent_loop(
 
     sandbox = _Sandbox(repo_path, reference_root)
 
-    user_parts = [f"任務需求：{task_description}"]
+    if base_description:
+        user_parts = [
+            "既有需求（這個工具已經依此實作過，這次修改後這些行為都必須維持不變）：\n" + base_description,
+            f"本次新增／修改的需求：{task_description}",
+        ]
+    else:
+        user_parts = [f"任務需求：{task_description}"]
     if task_type:
         user_parts.append(f"任務類型：{task_type}")
     if reference_root is not None:
@@ -470,15 +588,32 @@ async def _run_agent_loop(
     if additional_notes:
         user_parts.append(f"補充說明：{additional_notes}")
 
+    if test_cases:
+        rows = []
+        for i, c in enumerate(test_cases, 1):
+            kind = "必須失敗（非 0 exit code）" if c.get("expect_fail") else "必須成功"
+            rows.append(
+                f"{i}. 參數：{c.get('args') or '(無)'}"
+                + (f"｜stdin：{c['stdin']}" if c.get("stdin") else "")
+                + f"｜{kind}"
+                + (f"｜預期輸出：{c['expected']}" if c.get("expected") else "")
+                + (f"（比對：{c.get('match', 'exact')}）" if c.get("expected") else "")
+            )
+        user_parts.append(
+            "驗收案例（使用者提供的標準答案；你結束後系統會用這些案例自動跑你交付的成品，全部通過才算完成，"
+            "所以請讓每一筆都通過，且要真的實作邏輯，不可以把答案寫死）：\n" + "\n".join(rows)
+        )
+
     user_parts.append(tools_context)
 
     messages: list[dict] = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "system", "content": _SYSTEM_PROMPT + _delivery_rules(delivery_format, needs_gui, input_modes)},
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
     deadline = asyncio.get_event_loop().time() + _MAX_TASK_SECONDS
     verify_retries_used = 0
+    accept_retries_used = 0
     for step in range(_MAX_STEPS):
         if asyncio.get_event_loop().time() > deadline:
             raise TimeoutError(f"Exceeded {_MAX_TASK_SECONDS}s wall-clock budget after {step} step(s).")
@@ -493,6 +628,18 @@ async def _run_agent_loop(
 
         if not tool_calls:
             content = message.get("content", "").strip()
+            if acceptance_gate is not None:
+                gate_ok, gate_feedback = await acceptance_gate(sandbox)
+                if (
+                    not gate_ok
+                    and accept_retries_used < _MAX_ACCEPT_RETRIES
+                    and step < _MAX_STEPS - 1
+                ):
+                    accept_retries_used += 1
+                    logger.info("dev_agent acceptance failed; retry {}/{}", accept_retries_used, _MAX_ACCEPT_RETRIES)
+                    messages.append({"role": "user", "content": gate_feedback})
+                    continue
+                return content, sandbox
             if (
                 example_output
                 and verify_retries_used < _MAX_VERIFY_RETRIES
@@ -560,6 +707,13 @@ async def run_dev_agent_task(
     additional_notes: str | None = None,
     local_model: str | None = None,
     notify: str = "default",
+    delivery_format: str = "exe_bat",
+    needs_gui: bool = False,
+    input_modes: list[str] | None = None,
+    base_description: str | None = None,
+    test_cases: list[dict] | None = None,
+    cases_waived_reason: str | None = None,
+    spec: dict | None = None,
 ) -> dict:
     """Entry point — fire-and-forget background task, called right after a
     dev-task form submission. Drafts+writes+self-tests via the local model,
@@ -588,6 +742,40 @@ async def run_dev_agent_task(
 
     before_snapshot = _snapshot_tree(tools_root)
 
+    # Acceptance gate: runs the user's cases against the shipped launcher (no LLM).
+    # state is read again after the loop to build the report / final verdict.
+    accept: dict = {"summary": None, "build": None, "slug": None, "retries": 0}
+
+    async def _gate(live_sandbox: "_Sandbox") -> tuple[bool, str]:
+        _, touched = _diff_snapshots(before_snapshot, _snapshot_tree(tools_root))
+        slug = target_tool_name or new_tool_name or (sorted(touched)[0] if touched else None)
+        if slug is None:
+            return False, "你還沒有在 tools/ 底下建立任何檔案。請先把工具寫出來，再自測。"
+        accept["slug"] = slug
+        accept["runs"] = accept.get("runs", 0) + 1
+        exe_mode = delivery_format == "exe_bat"
+        if exe_mode:
+            build = await _build_exe_package(repo, slug, live_sandbox, needs_gui)
+            accept["build"] = build
+            if not build["ok"]:
+                return False, (
+                    "系統在你結束後自動把 .py 打包成 exe，但失敗了，請修正（常見原因：用了標準函式庫以外的套件、"
+                    "語法錯誤、bat 與主程式檔名對不上）：\n" + build["text"]
+                )
+            folder = repo / "release" / slug
+        else:
+            folder = repo / "tools" / slug
+        bats = sorted(folder.glob("run_*.bat")) or sorted(folder.glob("*.bat"))
+        if not bats:
+            return False, f"{folder} 底下找不到 .bat 啟動檔，請建立 run_{slug}.bat。"
+        result = await asyncio.to_thread(acceptance.run_acceptance, bats[0], test_cases or [], strip_path=exe_mode)
+        accept["summary"] = result
+        if result["all_ok"]:
+            return True, ""
+        return False, acceptance.feedback_for_model(result)
+
+    use_gate = bool(test_cases)
+
     try:
         summary, sandbox = await _run_agent_loop(
             task_description, repo, ref, attachment_path, tools_context,
@@ -601,6 +789,9 @@ async def run_dev_agent_task(
             output_format=output_format, completion_report=completion_report,
             result_format=result_format, keep_full_log=keep_full_log,
             additional_notes=additional_notes,
+            delivery_format=delivery_format, needs_gui=needs_gui, input_modes=input_modes,
+            base_description=base_description, test_cases=test_cases,
+            acceptance_gate=_gate if use_gate else None,
         )
     except Exception as exc:
         logger.error("dev_agent task aborted for '{}': {}", project_name, exc)
@@ -610,6 +801,7 @@ async def run_dev_agent_task(
         )
         return {"status": "aborted", "error": str(exc)}
 
+    logger.info("dev_agent loop finished for '{}' ({} self-test run(s)); starting review.", project_name, len(sandbox.self_test_log))
     after_snapshot = _snapshot_tree(tools_root)
     diff_text, touched_top = _diff_snapshots(before_snapshot, after_snapshot)
 
@@ -637,7 +829,42 @@ async def run_dev_agent_task(
                 repo_relative_path=f"tools/{tool_slug}",
                 reference_path=reference_path,
             )
-        self_test_result = "\n\n".join(sandbox.self_test_log) or "(local model 沒有呼叫 run_command 自測)"
+        model_log = "\n\n".join(sandbox.self_test_log) or "(local model 沒有呼叫 run_command 自測)"
+        # The gate already built + ran the cases on the final files; only build here
+        # when there was no gate (cases waived).
+        build_note = accept["build"] if use_gate else None
+        if build_note is None and delivery_format == "exe_bat":
+            build_note = await _build_exe_package(repo, tool_slug, sandbox, needs_gui)
+        acc_summary = accept["summary"] if use_gate else None
+        rounds = max(0, accept.get("runs", 1) - 1)
+        report = acceptance.report_markdown(
+            tool_slug, acc_summary,
+            build_text=build_note["text"] if build_note else None,
+            rounds=rounds,
+            waived_reason=None if use_gate else (cases_waived_reason or "沒有提供驗收案例"),
+        )
+        shipped = build_note is not None and build_note["ok"]
+        report_dir = repo / "release" / tool_slug if shipped else repo / "tools" / tool_slug
+        try:
+            report_dir.mkdir(parents=True, exist_ok=True)
+            (report_dir / "TEST_REPORT.md").write_text(report, encoding="utf-8")
+            if spec:
+                (repo / "tools" / tool_slug / "TASK_SPEC.json").write_text(
+                    json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+        except OSError as exc:
+            logger.error("Could not write TEST_REPORT.md/TASK_SPEC.json for '{}': {}", tool_slug, exc)
+        # The reviewer reads the system-generated report first; the model's own
+        # self-test log comes after it and is explicitly secondary.
+        self_test_result = report + "\n\n【模型自己的自測紀錄（僅供參考，結果以上面的報告為準）】\n" + model_log
+
+        block_reasons: list[str] = []
+        if use_gate and not (acc_summary and acc_summary["all_ok"]):
+            passed, total = (acc_summary["passed"], acc_summary["total"]) if acc_summary else (0, len(test_cases or []))
+            block_reasons.append(f"驗收未通過：{passed}/{total} 筆案例通過（已退回修正 {rounds} 輪）")
+        if delivery_format == "exe_bat" and build_note is not None and not build_note["ok"]:
+            block_reasons.append("exe 打包失敗")
+        force_block_reason = "；".join(block_reasons) or None
         change_log = await crud.create_tool_change_log(
             db,
             tool_id=tool.id,
@@ -657,16 +884,120 @@ async def run_dev_agent_task(
         change_summary=summary,
         diff_text=diff_text,
         self_test_result=self_test_result,
+        force_block_reason=force_block_reason,
     )
 
+    if build_note is not None:
+        review["build"] = build_note
+    review["acceptance"] = (
+        {"passed": acc_summary["passed"], "total": acc_summary["total"], "all_ok": acc_summary["all_ok"], "rounds": rounds}
+        if acc_summary
+        else {"waived": cases_waived_reason or "沒有提供驗收案例"}
+    )
+    review["report_path"] = str(report_dir / "TEST_REPORT.md")
     if notify == "default":
         await _notify_result(tool_slug, review, model_name)
 
     return {"status": "completed", "tool": tool_slug, "review": review}
 
 
+_BUILD_PYTHON = Path(__file__).resolve().parents[2] / "tools" / "exe_build" / ".venv" / "Scripts" / "python.exe"
+_BUILD_SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "exe_build" / "build_exe.py"
+_BUILD_TIMEOUT = 900.0
+# [/\x5c] = "/" or "\" (written as \x5c so the backslash can't be mangled by quoting layers)
+_BAT_RUN_RE = re.compile(r"^\$\s*(?:\.[/\x5c])?(?:[\w.\-]+[/\x5c])*(run_[\w.\-]*\.bat|[\w.\-]+\.bat)(?:\s+(.*))?$")
+
+
+def _smoke_args_from_log(self_test_log: list[str], tool_slug: str) -> list[str]:
+    """Argument strings of the model's own successful runs of the tool (via its
+    .bat, or `python <tool>.py ...` when it skipped the bat), replayed against
+    the built exe to prove it behaves like the source."""
+    out: list[str] = []
+    # [/\x5c] = "/" or "\" (the backslash is spelled \x5c so quoting layers can't mangle it)
+    py_run_re = re.compile(
+        r"^\$\s*(?:python3?|py)\s+(?:-X\s+\S+\s+)?\"?(?:[^\s\"]*[/\x5c])?"
+        + re.escape(tool_slug)
+        + r"\.py\"?(?:\s+(.*))?$"
+    )
+    for entry in self_test_log:
+        head, _, rest = entry.partition("\n")
+        if not rest.startswith("exit_code=0"):
+            continue
+        head = head.strip()
+        if any(op in head for op in ("&&", "||", "|", ">", "<")):
+            continue
+        if (m := _BAT_RUN_RE.match(head)) is not None:
+            args = (m.group(2) or "").strip()
+        elif (m := py_run_re.match(head)) is not None:
+            args = (m.group(1) or "").strip()
+        else:
+            continue
+        if args and args not in out:
+            out.append(args)
+    return out[:5]
+
+
+async def _build_exe_package(repo: Path, tool_slug: str, sandbox: "_Sandbox", needs_gui: bool) -> dict:
+    """Deterministic post-step: PyInstaller exe + release folder + smoke replay.
+    Never raises; returns {"ok": bool, "text": str} for the reviewer/notification."""
+    if not _BUILD_PYTHON.is_file() or not _BUILD_SCRIPT.is_file():
+        return {"ok": False, "text": "略過：找不到建置環境 tools/exe_build/.venv，沒有打包 exe。"}
+    if not (repo / "tools" / tool_slug).is_dir():
+        return {"ok": False, "text": f"略過：tools/{tool_slug}/ 不存在。"}
+    cmd = [str(_BUILD_PYTHON), "-X", "utf8", str(_BUILD_SCRIPT), "--repo", str(repo), "--tool", tool_slug]
+    if needs_gui:
+        cmd.append("--gui")
+    for args in _smoke_args_from_log(sandbox.self_test_log, tool_slug):
+        cmd += ["--smoke", args]
+
+    def _go() -> subprocess.CompletedProcess:
+        return subprocess.run(cmd, capture_output=True, timeout=_BUILD_TIMEOUT)
+
+    try:
+        proc = await asyncio.to_thread(_go)
+    except Exception as exc:  # noqa: BLE001 - includes TimeoutExpired
+        logger.error("exe build crashed for '{}': {}", tool_slug, exc)
+        return {"ok": False, "text": f"打包程序出錯：{exc}"}
+    raw = proc.stdout.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logger.error("exe build gave unparsable output for '{}': {}", tool_slug, raw[-500:])
+        return {"ok": False, "text": "打包失敗（輸出無法解析）：" + (raw or proc.stderr.decode("utf-8", errors="replace"))[-600:]}
+    if not data.get("ok"):
+        text = "打包失敗：" + str(data.get("error", "未知錯誤"))
+        if data.get("pyinstaller_tail"):
+            text += "\n" + data["pyinstaller_tail"][-600:]
+        for sm in data.get("smoke", []):
+            if not sm.get("match"):
+                text += f"\n參數 {sm['args']}：exe 輸出 {sm.get('stdout_exe')!r} ≠ 原始輸出 {sm.get('stdout_source')!r}"
+        logger.warning("exe build failed for '{}': {}", tool_slug, text)
+        return {"ok": False, "text": text}
+    n = len(data.get("smoke", []))
+    text = (
+        f"成功：{data['exe']}（{data['exe_mb']} MB），出貨資料夾 {data['release_dir']}。"
+        + (f"在沒有 Python 的環境重跑 {n} 組自測，輸出都與原始工具一致。" if n else "沒有可重播的 bat 自測，未做 exe 輸出比對。")
+        + "".join(f"\n警告：{w}" for w in data.get("warnings", []))
+    )
+    logger.info("exe build ok for '{}': {}", tool_slug, data["exe"])
+    return {"ok": True, "text": text}
+
+
 _CONFIDENCE_RE = re.compile(r"CONFIDENCE:\s*([0-9.]+)", re.IGNORECASE)
 _VERDICT_RE = re.compile(r"VERDICT:\s*(landed|blocked)", re.IGNORECASE)
+
+_REVIEW_NOTIFY_CHARS = 3000
+
+
+def _tidy_review_text(output: str) -> str:
+    """Drop the machine-readable CONFIDENCE/VERDICT lines (shown in the header
+    instead) so the human-readable reasoning gets the whole character budget."""
+    lines = [
+        ln for ln in (output or "").splitlines()
+        if not _CONFIDENCE_RE.match(ln.strip()) and not _VERDICT_RE.match(ln.strip())
+    ]
+    return "\n".join(lines).strip()
+
 
 _REVIEW_PROMPT_TEMPLATE = """你是資深工程師，正在審查一個工廠測試工具的變更，這個變更由一個 local 模型自動草擬完成，你的工作是把關。
 
@@ -691,13 +1022,14 @@ async def _run_review(
     change_summary: str,
     diff_text: str,
     self_test_result: str,
+    force_block_reason: str | None = None,
 ) -> dict:
     from backend.tasks.claude_wake import _run_claude
 
     prompt = _REVIEW_PROMPT_TEMPLATE.format(
         change_summary=change_summary[:4000],
         diff_text=diff_text[:8000],
-        self_test_result=self_test_result[:4000],
+        self_test_result=self_test_result[:6000],
     )
 
     review_source = "claude-code"
@@ -727,7 +1059,20 @@ async def _run_review(
         output = (output or "") + "\n\n(審查回覆無法解析出 CONFIDENCE/VERDICT，預設視為 blocked。)"
 
     status = "landed" if (verdict == "landed" and confidence >= _CONFIDENCE_THRESHOLD) else "blocked"
-    blocked_reason = None if status == "landed" else output[-1000:]
+    # Keep the review's *opening* (its conclusion and the fix list), not its
+    # tail: the last chars are just the CONFIDENCE/VERDICT lines already parsed
+    # above, and cutting from the front used to start the Telegram message
+    # mid-sentence. Telegram's hard limit is 4096 chars, so 3000 leaves room
+    # for the header line.
+    blocked_reason = None if status == "landed" else _tidy_review_text(output)[:_REVIEW_NOTIFY_CHARS]
+    if force_block_reason:
+        # The system's own checks (acceptance cases / exe build) outrank the reviewer's opinion.
+        status = "blocked"
+        blocked_reason = (force_block_reason + "\n\n" + _tidy_review_text(output))[:_REVIEW_NOTIFY_CHARS]
+    logger.info(
+        "dev_agent review done: status={} confidence={:.2f} source={}",
+        status, confidence, review_source,
+    )
 
     async with async_session_maker() as db:
         await crud.update_tool_change_log_review(
@@ -756,8 +1101,21 @@ async def _notify_result(tool_slug: str, review: dict, model_name: str) -> None:
         f"{icon} dev-agent（{model_name}）完成「{tool_slug}」\n"
         f"狀態：{review['status']}（信心分數 {review['confidence']:.2f}，審查來源 {review['review_source']}）"
     )
+    acc = review.get("acceptance")
+    if acc:
+        if acc.get("waived"):
+            text += f"\n\n🧪 驗收：未驗收（{acc['waived']}）"
+        else:
+            text += f"\n\n🧪 驗收案例：{acc['passed']}/{acc['total']} 通過{'✅' if acc['all_ok'] else '❌'}（退回修正 {acc['rounds']} 輪）"
+    if review.get("report_path"):
+        text += f"\n📄 測試報告：{review['report_path']}"
+    build = review.get("build")
+    if build:
+        text += f"\n\n📦 exe：{'✅' if build['ok'] else '❌'} {build['text'][:600]}"
     if review.get("reason"):
-        text += f"\n{review['reason'][:500]}"
+        text += f"\n\n{review['reason']}"
+        if len(review["reason"]) >= _REVIEW_NOTIFY_CHARS:
+            text += "\n…（內容過長已截斷，完整審查結果在 tool_change_logs.blocked_reason）"
     try:
         await _send_relay(text)
     except Exception as exc:

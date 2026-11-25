@@ -85,3 +85,7 @@ tools/llama/bin/
 
 # 本機 LLM 引擎遷移的設計紀錄：只留在本機，不公開
 DESIGN_本機LLM引擎遷移_llama.cpp.md
+
+# === exe build env (PyInstaller) ===
+tools/exe_build/.venv/
+tools/exe_build/work/

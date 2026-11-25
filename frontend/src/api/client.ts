@@ -28,6 +28,7 @@ import type {
   ToolListResponse,
   AttachmentUploadResponse,
   DevTaskSubmitRequest,
+  DevTaskSpec,
   DevTaskSubmitResponse,
 } from "./types";
 
@@ -305,6 +306,10 @@ export const api = {
     const formData = new FormData();
     formData.append("file", file);
     return requestMultipart(`/api/dev-tasks/attachment`, formData);
+  },
+
+  getDevTaskSpec(tool: string): Promise<DevTaskSpec> {
+    return request(`/api/dev-tasks/spec/${encodeURIComponent(tool)}`);
   },
 
   submitDevTask(body: DevTaskSubmitRequest): Promise<DevTaskSubmitResponse> {

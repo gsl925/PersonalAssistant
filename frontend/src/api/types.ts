@@ -252,8 +252,20 @@ export interface AttachmentUploadResponse {
   relative_path: string;
 }
 
+export interface AcceptanceCase {
+  args: string;
+  stdin?: string;
+  expected: string;
+  match: "exact" | "contains";
+  expect_fail: boolean;
+  note?: string;
+}
+
 export interface DevTaskSubmitRequest {
   description: string;
+  base_description?: string;
+  test_cases?: AcceptanceCase[];
+  cases_waived_reason?: string;
   reference_path?: string;
   attachment_path?: string;
   target_tool?: string;
@@ -281,6 +293,16 @@ export interface DevTaskSubmitRequest {
 
   additional_notes?: string;
   local_model?: string;
+  delivery_format?: "exe_bat" | "powershell_bat" | "bat_only";
+  needs_gui?: boolean;
+  input_modes?: Array<"prompt" | "config">;
+}
+
+// Saved/exported requirement spec (TASK_SPEC.json): the request fields plus the
+// cumulative description. Every field is optional so older/hand-edited files still load.
+export interface DevTaskSpec extends Partial<Omit<DevTaskSubmitRequest, "notify">> {
+  version?: number;
+  saved_at?: string;
 }
 
 export interface DevTaskSubmitResponse {

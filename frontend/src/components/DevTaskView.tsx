@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "../api/client";
-import type { OllamaModel, ToolOut } from "../api/types";
+import type { AcceptanceCase, DevTaskSpec, DevTaskSubmitRequest, OllamaModel, ToolOut } from "../api/types";
 
 const TASK_TYPE_OPTIONS = ["彙整報表", "log 解析計算數值", "修改既有工具", "建立自動化腳本", "其他"];
 
@@ -65,6 +65,30 @@ function CheckboxGroup({
   );
 }
 
+const blankCase = (expect_fail = false): AcceptanceCase => ({
+  args: "",
+  stdin: "",
+  expected: "",
+  match: "exact",
+  expect_fail,
+});
+
+const initialCases = (): AcceptanceCase[] => [blankCase(false), blankCase(true)];
+
+// Mirrors backend/tasks/acceptance.validate_cases so the user is told before submitting.
+function casesProblem(cases: AcceptanceCase[]): string | null {
+  const filled = cases.filter((c) => c.args.trim() || c.expected.trim() || (c.stdin ?? "").trim() || c.expect_fail);
+  if (!filled.some((c) => !c.expect_fail && c.expected.trim())) {
+    return "至少要有 1 筆「成功」案例：填入參數與預期輸出（例如 參數 C3FC0100 → 預期輸出 00130243）";
+  }
+  if (!filled.some((c) => c.expect_fail)) {
+    return "至少要有 1 筆「預期失敗」案例：勾選「預期失敗」，並填一個錯誤的輸入（例如 ZZ），工具必須報錯";
+  }
+  const bad = filled.findIndex((c) => /[&|<>^%]/.test(c.args));
+  if (bad >= 0) return `第 ${bad + 1} 筆的參數含有不允許的字元（& | < > ^ %）`;
+  return null;
+}
+
 function SectionCard({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="card" style={{ marginBottom: 14 }}>
@@ -107,6 +131,14 @@ export default function DevTaskView() {
   const [completionReport, setCompletionReport] = useState<string[]>([]);
   const [resultFormat, setResultFormat] = useState("");
   const [keepFullLog, setKeepFullLog] = useState(true);
+  const [baseDescription, setBaseDescription] = useState("");
+  const [testCases, setTestCases] = useState<AcceptanceCase[]>(initialCases);
+  const [casesWaived, setCasesWaived] = useState(false);
+  const [waivedReason, setWaivedReason] = useState("");
+  const importRef = useRef<HTMLInputElement>(null);
+  const [deliveryFormat, setDeliveryFormat] = useState<"exe_bat" | "powershell_bat" | "bat_only">("exe_bat");
+  const [needsGui, setNeedsGui] = useState(false);
+  const [inputModes, setInputModes] = useState<Array<"prompt" | "config">>([]);
 
   const [additionalNotes, setAdditionalNotes] = useState("");
 
@@ -144,36 +176,21 @@ export default function DevTaskView() {
       setResultMsg("✗ 請先填需求描述");
       return;
     }
+    const problem = casesBlockReason();
+    if (problem) {
+      setResultMsg(`✗ 驗收案例不完整：${problem}`);
+      return;
+    }
     setSubmitting(true);
     setResultMsg("");
     try {
-      await api.submitDevTask({
-        description: trimmed,
-        reference_path: referencePath.trim() || undefined,
-        attachment_path: attachmentPath ?? undefined,
-        target_tool: targetTool || undefined,
-        new_tool_name: newToolName.trim() || undefined,
-        notify,
-        task_type: taskType || undefined,
-        example_input: exampleInput.trim() || undefined,
-        example_output: exampleOutput.trim() || undefined,
-        input_source: inputSource.length ? inputSource : undefined,
-        file_filter: fileFilter.length ? fileFilter : undefined,
-        filter_detail: filterDetail.trim() || undefined,
-        folder_depth: folderDepth || undefined,
-        extraction_method: extractionMethod.length ? extractionMethod : undefined,
-        calc_method: calcMethod.length ? calcMethod : undefined,
-        exception_handling: exceptionHandling.length ? exceptionHandling : undefined,
-        comparison_scope: comparisonScope.length ? comparisonScope : undefined,
-        output_format: outputFormat.length ? outputFormat : undefined,
-        completion_report: completionReport.length ? completionReport : undefined,
-        result_format: resultFormat || undefined,
-        keep_full_log: keepFullLog,
-        additional_notes: additionalNotes.trim() || undefined,
-        local_model: localModel || undefined,
-      });
+      await api.submitDevTask(buildRequest(trimmed));
       setResultMsg("✓ 已送出，寫入 factory-tools 的「📮 你的指示」，下次開互動 session 或巡邏時會處理。");
       setDescription("");
+      setBaseDescription("");
+      setTestCases(initialCases());
+      setCasesWaived(false);
+      setWaivedReason("");
       setReferencePath("");
       setTargetTool("");
       setNewToolName("");
@@ -202,6 +219,116 @@ export default function DevTaskView() {
     }
   }
 
+  function casesBlockReason(): string | null {
+    if (casesWaived) return waivedReason.trim() ? null : "勾了「免驗收」就要寫理由";
+    return casesProblem(testCases);
+  }
+
+  function buildRequest(trimmed: string): DevTaskSubmitRequest {
+    return {
+        description: trimmed,
+        base_description: baseDescription.trim() || undefined,
+        test_cases: casesWaived ? [] : testCases.filter((c) => c.args.trim() || c.expected.trim() || (c.stdin ?? "").trim() || c.expect_fail).map((c) => ({ ...c, stdin: c.stdin?.trim() ? c.stdin : undefined })),
+        cases_waived_reason: casesWaived ? waivedReason.trim() : undefined,
+        reference_path: referencePath.trim() || undefined,
+        attachment_path: attachmentPath ?? undefined,
+        target_tool: targetTool || undefined,
+        new_tool_name: newToolName.trim() || undefined,
+        notify,
+        task_type: taskType || undefined,
+        example_input: exampleInput.trim() || undefined,
+        example_output: exampleOutput.trim() || undefined,
+        input_source: inputSource.length ? inputSource : undefined,
+        file_filter: fileFilter.length ? fileFilter : undefined,
+        filter_detail: filterDetail.trim() || undefined,
+        folder_depth: folderDepth || undefined,
+        extraction_method: extractionMethod.length ? extractionMethod : undefined,
+        calc_method: calcMethod.length ? calcMethod : undefined,
+        exception_handling: exceptionHandling.length ? exceptionHandling : undefined,
+        comparison_scope: comparisonScope.length ? comparisonScope : undefined,
+        output_format: outputFormat.length ? outputFormat : undefined,
+        completion_report: completionReport.length ? completionReport : undefined,
+        result_format: resultFormat || undefined,
+        keep_full_log: keepFullLog,
+        additional_notes: additionalNotes.trim() || undefined,
+        local_model: localModel || undefined,
+        delivery_format: deliveryFormat,
+        needs_gui: deliveryFormat === "exe_bat" && needsGui,
+        input_modes: deliveryFormat === "exe_bat" ? inputModes : [],
+    };
+  }
+
+  // Fill the form from a saved/imported spec. The spec's description becomes the
+  // read-only "existing requirements" block; the main box is left for what is NEW.
+  function applySpec(spec: DevTaskSpec) {
+    setBaseDescription(spec.description ?? "");
+    setDescription("");
+    setReferencePath(spec.reference_path ?? "");
+    setTaskType(spec.task_type ?? "");
+    setExampleInput(spec.example_input ?? "");
+    setExampleOutput(spec.example_output ?? "");
+    setInputSource(spec.input_source ?? []);
+    setFileFilter(spec.file_filter ?? []);
+    setFilterDetail(spec.filter_detail ?? "");
+    setFolderDepth(spec.folder_depth ?? "");
+    setExtractionMethod(spec.extraction_method ?? []);
+    setCalcMethod(spec.calc_method ?? []);
+    setExceptionHandling(spec.exception_handling ?? []);
+    setComparisonScope(spec.comparison_scope ?? []);
+    setOutputFormat(spec.output_format ?? []);
+    setCompletionReport(spec.completion_report ?? []);
+    setResultFormat(spec.result_format ?? "");
+    setKeepFullLog(spec.keep_full_log ?? true);
+    setAdditionalNotes(spec.additional_notes ?? "");
+    setDeliveryFormat(spec.delivery_format ?? "exe_bat");
+    setNeedsGui(!!spec.needs_gui);
+    setInputModes(spec.input_modes ?? []);
+    const cases = (spec.test_cases ?? []).map((c) => ({ ...blankCase(), ...c, stdin: c.stdin ?? "" }));
+    setTestCases(cases.length ? cases : initialCases());
+    setCasesWaived(!!spec.cases_waived_reason);
+    setWaivedReason(spec.cases_waived_reason ?? "");
+  }
+
+  async function loadSavedSpec() {
+    if (!targetTool) return;
+    setResultMsg("");
+    try {
+      applySpec(await api.getDevTaskSpec(targetTool));
+      setResultMsg(`✓ 已載入「${targetTool}」上次的需求與驗收案例。上面只需要填這次新增／修改的部分。`);
+    } catch (err) {
+      setResultMsg(err instanceof Error ? `✗ ${err.message}` : "✗ 載入失敗");
+    }
+  }
+
+  async function importSpecFile(file: File) {
+    try {
+      const spec = JSON.parse(await file.text()) as DevTaskSpec;
+      applySpec(spec);
+      setResultMsg(`✓ 已匯入「${file.name}」。上面只需要填這次新增／修改的部分。`);
+    } catch {
+      setResultMsg("✗ 匯入失敗：不是有效的需求檔（.json）");
+    }
+  }
+
+  function exportSpecFile() {
+    const req = buildRequest(description.trim());
+    const spec: DevTaskSpec = {
+      version: 1,
+      ...req,
+      description: baseDescription.trim()
+        ? `${baseDescription.trim()}\n\n【追加】${description.trim()}`.trim()
+        : description.trim(),
+      base_description: undefined,
+    };
+    const blob = new Blob([JSON.stringify(spec, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${targetTool || newToolName.trim() || "task"}_需求.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <div>
       <p className="muted" style={{ fontSize: 12 }}>
@@ -209,8 +336,42 @@ export default function DevTaskView() {
       </p>
 
       <SectionCard title="🛠️ 新開發任務">
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 6 }}>
+          <button onClick={loadSavedSpec} disabled={!targetTool} title="先在下面選「目標工具」">
+            📥 載入所選工具上次的需求
+          </button>
+          <button onClick={() => importRef.current?.click()}>📂 匯入需求檔 (.json)</button>
+          <button onClick={exportSpecFile}>💾 匯出目前表單</button>
+          <input
+            ref={importRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) importSpecFile(file);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <p className="muted" style={{ fontSize: 11, marginTop: 0, marginBottom: 10 }}>
+          改既有工具時，先在下面選「目標工具」再按載入；原本的需求與驗收案例會沿用（舊案例自動變成回歸測試），你只填新增的部分。
+        </p>
+        {baseDescription && (
+          <div style={{ marginBottom: 10 }}>
+            <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+              既有需求（沿用，不用重填）{" "}
+              <button onClick={() => setBaseDescription("")} style={{ marginLeft: 6 }}>
+                清除
+              </button>
+            </label>
+            <textarea rows={3} readOnly value={baseDescription} style={{ width: "100%", resize: "vertical", opacity: 0.75 }} />
+          </div>
+        )}
         <div style={{ marginBottom: 10 }}>
-          <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>需求描述</label>
+          <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+            {baseDescription ? "這次新增／修改的需求" : "需求描述"}
+          </label>
           <textarea
             rows={4}
             placeholder="描述想要的功能或改動…"
@@ -409,7 +570,110 @@ export default function DevTaskView() {
         />
       </SectionCard>
 
+      <SectionCard title="🧪 驗收案例（必填：系統會用這些案例實際跑成品，全部通過才算完成）">
+        <p className="muted" style={{ fontSize: 11, marginTop: 0 }}>
+          至少 1 筆「成功」（參數 → 預期輸出）和 1 筆「預期失敗」（錯誤輸入，工具必須報錯並以非 0 結束）。參數不能含 &amp; | &lt; &gt; ^ %。
+          「雙擊詢問」的工具，參數留空、在 stdin 填要輸入的值，比對選「包含」。
+        </p>
+        {!casesWaived && casesProblem(testCases) && (
+          <p style={{ fontSize: 12, color: "#e5a50a", margin: "4px 0 8px" }}>⚠️ {casesProblem(testCases)}</p>
+        )}
+        {!casesWaived && (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ textAlign: "left" }}>
+                  <th>參數</th>
+                  <th>stdin（選填）</th>
+                  <th>預期輸出</th>
+                  <th>比對</th>
+                  <th>預期失敗</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {testCases.map((c, i) => {
+                  const set = (patch: Partial<AcceptanceCase>) =>
+                    setTestCases(testCases.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+                  return (
+                    <tr key={i}>
+                      <td><input type="text" value={c.args} onChange={(e) => set({ args: e.target.value })} placeholder="例如 C3FC0100" style={{ width: "100%" }} /></td>
+                      <td><input type="text" value={c.stdin ?? ""} onChange={(e) => set({ stdin: e.target.value })} style={{ width: "100%" }} /></td>
+                      <td><input type="text" value={c.expected} onChange={(e) => set({ expected: e.target.value })} placeholder={c.expect_fail ? "（選填）錯誤訊息要包含的字" : "例如 00130243"} style={{ width: "100%" }} /></td>
+                      <td>
+                        <select value={c.match} onChange={(e) => set({ match: e.target.value as "exact" | "contains" })}>
+                          <option value="exact">完全相同</option>
+                          <option value="contains">包含</option>
+                        </select>
+                      </td>
+                      <td style={{ textAlign: "center" }}><input type="checkbox" checked={c.expect_fail} onChange={(e) => set({ expect_fail: e.target.checked })} /></td>
+                      <td><button onClick={() => setTestCases(testCases.filter((_, j) => j !== i))} disabled={testCases.length <= 1}>✕</button></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            <button style={{ marginTop: 6 }} onClick={() => setTestCases([...testCases, blankCase()])}>＋ 新增一列</button>
+          </div>
+        )}
+        <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4, marginTop: 8 }}>
+          <input type="checkbox" checked={casesWaived} onChange={(e) => setCasesWaived(e.target.checked)} />
+          這個任務無法用輸出比對（例如只產生檔案），免驗收——報告會明確標示「未驗收」
+        </label>
+        {casesWaived && (
+          <input
+            type="text"
+            placeholder="免驗收的理由（必填）"
+            value={waivedReason}
+            onChange={(e) => setWaivedReason(e.target.value)}
+            style={{ width: "100%", marginTop: 4 }}
+          />
+        )}
+      </SectionCard>
+
       <SectionCard title="📤 OUTPUT">
+        <div style={{ marginBottom: 10 }}>
+          <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+            交付形式（產線電腦沒有 Python，成品要整個資料夾複製過去就能跑）
+          </label>
+          <select
+            value={deliveryFormat}
+            onChange={(e) => setDeliveryFormat(e.target.value as "exe_bat" | "powershell_bat" | "bat_only")}
+            style={{ width: "100%" }}
+          >
+            <option value="exe_bat">exe + bat（預設：邏輯在 exe，現場只改 bat 的設定區）</option>
+            <option value="powershell_bat">PowerShell + bat（簡單任務；現場可直接改 .ps1）</option>
+            <option value="bat_only">只有 bat（極簡單、不涉及大數運算）</option>
+          </select>
+          {deliveryFormat === "exe_bat" && (
+            <>
+              <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                輸入方式：命令列參數與拖放到 bat 一定支援；不勾選下面兩項時，由 agent 依任務判斷。
+              </div>
+              {([
+                ["prompt", "雙擊 bat 沒帶參數時，詢問輸入（適合手動輸入單一值）"],
+                ["config", "現場可調的值放 settings.ini（與 bat 同資料夾）"],
+              ] as const).map(([key, text]) => (
+                <label key={key} style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4, marginTop: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={inputModes.includes(key)}
+                    onChange={(e) =>
+                      setInputModes(e.target.checked ? [...inputModes, key] : inputModes.filter((m) => m !== key))
+                    }
+                  />
+                  {text}
+                </label>
+              ))}
+            </>
+          )}
+          {deliveryFormat === "exe_bat" && (
+            <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 4, marginTop: 6 }}>
+              <input type="checkbox" checked={needsGui} onChange={(e) => setNeedsGui(e.target.checked)} />
+              需要圖形介面（預設不勾，產線工具純命令列）
+            </label>
+          )}
+        </div>
         <CheckboxGroup label="交付格式" options={OUTPUT_FORMAT_OPTIONS} selected={outputFormat} onChange={setOutputFormat} />
         <CheckboxGroup
           label="完成狀態回報"
@@ -459,7 +723,7 @@ export default function DevTaskView() {
           </select>
         </div>
 
-        <button className="primary" onClick={submit} disabled={submitting || uploading}>
+        <button className="primary" onClick={submit} disabled={submitting || uploading || !!casesBlockReason()}>
           {submitting ? "送出中…" : "送出"}
         </button>
 
