@@ -53,7 +53,11 @@ class WebclipAdapter(BaseAdapter):
                     )
 
             if transcript:
-                _, title = await self._fetch_page(url)
+                # oEmbed gives the real video title; scraping YouTube's HTML
+                # <title> is unreliable (consent page / bare "- YouTube").
+                title = await self._fetch_youtube_title(video_id)
+                if not title:
+                    _, title = await self._fetch_page(url)
                 content_type = self._detect_content_type(url, transcript)
                 # Official captions are text, not ASR output — nothing to
                 # correct. Only whisper's fallback transcription goes
@@ -102,6 +106,23 @@ class WebclipAdapter(BaseAdapter):
                 return parsed.path[len(prefix):].split("/")[0] or None
 
         return None
+
+    async def _fetch_youtube_title(self, video_id: str) -> str | None:
+        try:
+            async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT) as client:
+                resp = await client.get(
+                    "https://www.youtube.com/oembed",
+                    params={
+                        "url": f"https://www.youtube.com/watch?v={video_id}",
+                        "format": "json",
+                    },
+                )
+                resp.raise_for_status()
+                title = (resp.json().get("title") or "").strip()
+                return _S2TWP.convert(title) if title else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("oEmbed title fetch failed for {}: {}", video_id, exc)
+            return None
 
     async def _fetch_youtube_transcript(self, video_id: str) -> str | None:
         try:

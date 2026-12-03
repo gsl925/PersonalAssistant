@@ -1409,6 +1409,11 @@ class Orchestrator:
         # Run the agent with retry logic
         agent_result = await self._execute_agent_with_retry(skill, processed)
 
+        # For videos the adapter's title (oEmbed) is authoritative; the LLM
+        # only sees a transcript and tends to invent a title from its opening.
+        if processed.metadata.get("is_video") and processed.metadata.get("page_title"):
+            agent_result["title"] = processed.metadata["page_title"]
+
         # Additive long-form video digest (sectioned summary + timestamps +
         # confidence score) — Dashboard-only, never touches the agent's own
         # summary/key_points/tags. A failure here must not fail the save.
@@ -1523,6 +1528,8 @@ class Orchestrator:
         category, suggested_tags, ...) the rest of the pipeline relies on.
         """
         user_content = processed.original_content or ""
+        if processed.metadata.get("is_video") and processed.metadata.get("page_title"):
+            user_content = f"Video title: {processed.metadata['page_title']}\n\n{user_content}"
         if processed.source_url:
             user_content = f"URL: {processed.source_url}\n\n{user_content}"
 
