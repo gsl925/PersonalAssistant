@@ -209,6 +209,10 @@ class Settings(BaseSettings):
     OLLAMA_CLOUD_BASE_URL: str = ""
     OLLAMA_CLOUD_API_KEY: str = ""
 
+    # Self-hosted SearXNG that dev_agent's web_search tool queries (see
+    # tools/searxng/). Empty disables dev_agent's web tools entirely.
+    SEARXNG_BASE_URL: str = "http://localhost:8888"
+
     @property
     def local_base_url(self) -> str:
         if self.LOCAL_LLM_BASE_URL:

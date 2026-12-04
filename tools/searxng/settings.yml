@@ -1,0 +1,19 @@
+# SearXNG config for dev_agent's web_search tool (see backend/tasks/web_tools.py).
+# Mounted into the container by docker-compose.yml. Bound to localhost only.
+use_default_settings: true
+
+general:
+  instance_name: "dev-agent-search"
+
+search:
+  # dev_agent reads results as JSON; the default image only serves html.
+  formats:
+    - html
+    - json
+  safe_search: 1
+
+server:
+  # Required by SearXNG; this instance is only reachable from this machine.
+  secret_key: "change-me-local-only"
+  limiter: false          # no public traffic, so the bot limiter only gets in the way
+  image_proxy: false

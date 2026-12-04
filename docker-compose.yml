@@ -36,6 +36,19 @@ services:
       - assistant-net
     restart: unless-stopped
 
+  # Search backend for dev_agent's web_search tool (SEARXNG_BASE_URL).
+  # Published on 127.0.0.1 only — it must not be reachable from the LAN.
+  searxng:
+    image: searxng/searxng:latest
+    container_name: assistant_searxng
+    ports:
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./tools/searxng/settings.yml:/etc/searxng/settings.yml:ro
+    networks:
+      - assistant-net
+    restart: unless-stopped
+
 networks:
   assistant-net:
     driver: bridge

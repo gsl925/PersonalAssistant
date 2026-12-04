@@ -44,7 +44,7 @@ from loguru import logger
 from backend.config import settings
 from backend.knowledge import crud
 from backend.knowledge.db import async_session_maker
-from backend.tasks import acceptance
+from backend.tasks import acceptance, web_tools
 
 _DEFAULT_LOCAL_MODEL = "qwen3-coder:30b"
 _MAX_STEPS = 50  # includes the steps spent on acceptance-failure retries
@@ -256,6 +256,10 @@ _TOOLS_SCHEMA = [
 ]
 
 
+def _tools_schema() -> list[dict]:
+    return _TOOLS_SCHEMA + (web_tools.WEB_TOOLS_SCHEMA if web_tools.web_enabled() else [])
+
+
 class _ToolError(Exception):
     """A tool call failed in a way that should be reported back to the model
     as a tool result, not crash the whole loop."""
@@ -403,7 +407,7 @@ async def _call_local_chat(messages: list[dict], model_name: str) -> dict:
                 json={
                     "model": model_name,
                     "messages": messages,
-                    "tools": _TOOLS_SCHEMA,
+                    "tools": _tools_schema(),
                     "stream": False,
                     "options": {"temperature": _DRAFT_TEMPERATURE},
                 },
@@ -416,7 +420,7 @@ async def _call_local_chat(messages: list[dict], model_name: str) -> dict:
                 json={
                     "model": model_name,
                     "messages": messages,
-                    "tools": _TOOLS_SCHEMA,
+                    "tools": _tools_schema(),
                     "temperature": _DRAFT_TEMPERATURE,
                 },
             )
@@ -534,6 +538,14 @@ async def _run_agent_loop(
     reference_root, reference_file_hint = _normalize_reference_path(reference_path)
 
     sandbox = _Sandbox(repo_path, reference_root)
+    # Anything in here must never appear in a web_search query (it would leave
+    # the machine): the user's sample data and the local paths.
+    web_blocked_terms = [
+        line.strip()
+        for text in (example_input, example_output)
+        for line in (text or "").splitlines()
+        if len(line.strip()) >= 6
+    ] + [str(p) for p in (reference_root, repo_path) if p is not None]
 
     if base_description:
         user_parts = [
@@ -607,7 +619,12 @@ async def _run_agent_loop(
     user_parts.append(tools_context)
 
     messages: list[dict] = [
-        {"role": "system", "content": _SYSTEM_PROMPT + _delivery_rules(delivery_format, needs_gui, input_modes)},
+        {
+            "role": "system",
+            "content": _SYSTEM_PROMPT
+            + _delivery_rules(delivery_format, needs_gui, input_modes)
+            + (web_tools.WEB_RULES_PROMPT if web_tools.web_enabled() else ""),
+        },
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
@@ -671,7 +688,10 @@ async def _run_agent_loop(
                 except Exception:
                     args = {}
             logger.info("dev_agent tool call: {}({})", name, args)
-            result = sandbox.dispatch(name, args)
+            if name in web_tools.WEB_TOOL_NAMES:
+                result = await web_tools.run_web_tool(name, args, web_blocked_terms)
+            else:
+                result = sandbox.dispatch(name, args)
             tool_msg = {"role": "tool", "content": result}
             if call.get("id"):  # OpenAI format pairs results by id; Ollama's native one has none
                 tool_msg["tool_call_id"] = call["id"]
