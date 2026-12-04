@@ -209,8 +209,13 @@ class Settings(BaseSettings):
     OLLAMA_CLOUD_BASE_URL: str = ""
     OLLAMA_CLOUD_API_KEY: str = ""
 
-    # Self-hosted SearXNG that dev_agent's web_search tool queries (see
-    # tools/searxng/). Empty disables dev_agent's web tools entirely.
+    # dev_agent's web_search backend: "ddgs" (the ddgs Python package, no server
+    # needed), "searxng" (SEARXNG_BASE_URL — own machine/WSL or another host, see
+    # tools/searxng/), or "off" (the model gets no web tools).
+    SEARCH_BACKEND: Literal["ddgs", "searxng", "off"] = "ddgs"
+    # ddgs engines tried in order; DuckDuckGo itself is left out because it
+    # bot-challenges ("No results found") from this network.
+    DDGS_BACKENDS: str = "bing,google,yahoo"
     SEARXNG_BASE_URL: str = "http://localhost:8888"
 
     @property

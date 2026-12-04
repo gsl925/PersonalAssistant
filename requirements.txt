@@ -64,6 +64,9 @@ sentence-transformers>=3.0.0
 # --- Async File I/O ---
 aiofiles>=23.2.0
 
+# --- dev_agent web search (SEARCH_BACKEND=ddgs) ---
+ddgs>=9.0.0
+
 # --- Logging ---
 loguru>=0.7.0
 

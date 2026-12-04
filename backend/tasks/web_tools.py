@@ -1,11 +1,15 @@
-"""Web tools for dev_agent's local model: `web_search` (via a self-hosted
-SearXNG) and `fetch_url`.
+"""Web tools for dev_agent's local model: `web_search` and `fetch_url`.
+
+`web_search` has two interchangeable backends (settings.SEARCH_BACKEND):
+`ddgs` (default) — the `ddgs` Python package, in-process, no server or key
+needed; `searxng` — a self-hosted SearXNG (own machine/WSL, or another host via
+SEARXNG_BASE_URL). `off` gives the model no web tools at all.
 
 The local model drafts code from factory data that must not leave the machine,
 so these tools are deliberately narrow:
 
-- Search goes to the SearXNG instance, which forwards the query to public
-  engines. The query IS the data that leaves the machine, so it is length-capped
+- Search sends the query to public engines (directly for ddgs, via SearXNG
+  otherwise). The query IS the data that leaves the machine, so it is length-capped
   and refused when it contains anything the task marked as private (example
   input/output, reference/repo paths) — see `check_query`.
 - `fetch_url` is a read-only GET of public http(s) pages. It refuses anything
@@ -48,7 +52,7 @@ WEB_TOOLS_SCHEMA = [
         "function": {
             "name": "web_search",
             "description": (
-                "Search the public web (via SearXNG) for technical documentation, API usage or library "
+                "Search the public web for technical documentation, API usage or library "
                 "behaviour. The query leaves this machine: use short generic keywords only, never paste "
                 "task text, sample data, SNs, model codes or file paths."
             ),
@@ -88,7 +92,10 @@ WEB_RULES_PROMPT = (
 
 
 def web_enabled() -> bool:
-    return bool(settings.SEARXNG_BASE_URL.strip())
+    backend = settings.SEARCH_BACKEND
+    if backend == "ddgs":
+        return True
+    return backend == "searxng" and bool(settings.SEARXNG_BASE_URL.strip())
 
 
 def check_query(query: str, blocked_terms: list[str]) -> str | None:
@@ -111,16 +118,53 @@ def check_query(query: str, blocked_terms: list[str]) -> str | None:
     return None
 
 
-async def web_search(query: str, blocked_terms: list[str]) -> str:
-    err = check_query(query, blocked_terms)
-    if err:
-        return err
+def _format_results(results: list[dict]) -> str:
+    if not results:
+        return "(no results)"
+    lines = []
+    for i, r in enumerate(results[:_MAX_RESULTS], 1):
+        snippet = " ".join(str(r.get("content", "")).split())[:_SNIPPET_CHARS]
+        title = str(r.get("title", "")).strip()
+        lines.append(f"{i}. {title}\n   {r.get('url', '')}\n   {snippet}")
+    return _UNTRUSTED_NOTE + "\n" + "\n".join(lines)
+
+
+def _ddgs_search_sync(query: str) -> list[dict]:
+    """Tries each configured ddgs engine in order; the first with results wins.
+    DuckDuckGo itself often bot-challenges, so the default list avoids it."""
+    from ddgs import DDGS  # imported lazily: only needed when this backend is used
+
+    last_exc: Exception | None = None
+    for engine in (e.strip() for e in settings.DDGS_BACKENDS.split(",")):
+        if not engine:
+            continue
+        try:
+            raw = DDGS(timeout=_TIMEOUT).text(query, max_results=_MAX_RESULTS, backend=engine)
+        except Exception as exc:  # ddgs raises its own exception types for "no results"/rate limits
+            last_exc = exc
+            continue
+        if raw:
+            return [{"title": r.get("title", ""), "url": r.get("href", ""), "content": r.get("body", "")} for r in raw]
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+async def _search_ddgs(query: str) -> str:
+    try:
+        results = await asyncio.to_thread(_ddgs_search_sync, query)
+    except ImportError:
+        return "ERROR: the `ddgs` package is not installed (pip install ddgs). Continue without web search."
+    except Exception as exc:
+        return f"ERROR: web search is unavailable ({type(exc).__name__}: {exc}). Continue without it."
+    return _format_results(results)
+
+
+async def _search_searxng(query: str) -> str:
     base = settings.SEARXNG_BASE_URL.strip().rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.get(
-                base + "/search", params={"q": query.strip(), "format": "json", "safesearch": 1}
-            )
+            resp = await client.get(base + "/search", params={"q": query, "format": "json", "safesearch": 1})
     except httpx.HTTPError as exc:
         return f"ERROR: web search is unavailable ({type(exc).__name__}: {exc}). Continue without it."
     if resp.status_code == 403:
@@ -128,16 +172,19 @@ async def web_search(query: str, blocked_terms: list[str]) -> str:
     if resp.status_code != 200:
         return f"ERROR: SearXNG returned HTTP {resp.status_code}."
     try:
-        results = resp.json().get("results", [])[:_MAX_RESULTS]
+        results = resp.json().get("results", [])
     except ValueError:
         return "ERROR: SearXNG did not return JSON."
-    if not results:
-        return "(no results)"
-    lines = []
-    for i, r in enumerate(results, 1):
-        snippet = " ".join(str(r.get("content", "")).split())[:_SNIPPET_CHARS]
-        lines.append(f"{i}. {r.get('title', '').strip()}\n   {r.get('url', '')}\n   {snippet}")
-    return _UNTRUSTED_NOTE + "\n" + "\n".join(lines)
+    return _format_results(results)
+
+
+async def web_search(query: str, blocked_terms: list[str]) -> str:
+    err = check_query(query, blocked_terms)
+    if err:
+        return err
+    if settings.SEARCH_BACKEND == "ddgs":
+        return await _search_ddgs(query.strip())
+    return await _search_searxng(query.strip())
 
 
 class _TextExtractor(HTMLParser):
@@ -222,7 +269,7 @@ async def fetch_url(url: str) -> str:
 
 async def run_web_tool(name: str, args: dict, blocked_terms: list[str]) -> str:
     if not web_enabled():
-        return "ERROR: web tools are disabled (SEARXNG_BASE_URL is empty)."
+        return "ERROR: web tools are disabled (SEARCH_BACKEND)."
     if name == "web_search":
         return await web_search(str(args.get("query", "")), blocked_terms)
     if name == "fetch_url":
