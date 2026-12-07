@@ -203,6 +203,40 @@ async def upload_attachment(file: UploadFile) -> AttachmentUploadResponse:
     return AttachmentUploadResponse(relative_path=f"_inbox/{dest_filename}")
 
 
+class ClarifyRequest(BaseModel):
+    description: str = ""
+    base_description: str | None = None
+    attachment_paths: list[str] = []
+    use_cloud: bool = False  # opt-in: screenshots are sent to Claude
+
+
+class ClarifyResponse(BaseModel):
+    requirement: str
+    model: str
+
+
+@router.post("/clarify", response_model=ClarifyResponse)
+async def clarify(body: ClarifyRequest) -> ClarifyResponse:
+    """Have a vision-capable model turn the rough request + screenshots into a
+    clear requirement for the user to review before submitting."""
+    from backend.tasks.requirement_clarifier import clarify_requirement
+
+    inbox = (_factory_tools_repo_path() / "_inbox").resolve()
+    paths: list[Path] = []
+    for rel in body.attachment_paths:
+        p = (_factory_tools_repo_path() / rel).resolve()
+        if inbox not in p.parents:  # only files the upload endpoint put in _inbox
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"附件路徑不合法：{rel}"
+            )
+        paths.append(p)
+    try:
+        result = await clarify_requirement(body.description, body.base_description, paths, body.use_cloud)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+    return ClarifyResponse(**result)
+
+
 def _fmt_list(items: list[str]) -> str:
     return "、".join(items) if items else "無"
 

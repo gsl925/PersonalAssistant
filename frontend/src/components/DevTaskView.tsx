@@ -145,6 +145,45 @@ export default function DevTaskView() {
   const [submitting, setSubmitting] = useState(false);
   const [resultMsg, setResultMsg] = useState("");
 
+  // Requirement clarification: a vision-capable model rewrites the rough request +
+  // screenshots into a clear requirement; the user must confirm it before submitting.
+  const [clarified, setClarified] = useState("");
+  const [clarifiedBy, setClarifiedBy] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const [useCloud, setUseCloud] = useState(false);
+  const [clarifying, setClarifying] = useState(false);
+
+  // Inputs changed after clarifying -> the confirmed text may be stale, ask again.
+  useEffect(() => {
+    setConfirmed(false);
+  }, [description, baseDescription, attachments, useCloud]);
+
+  async function clarify() {
+    setClarifying(true);
+    setResultMsg("");
+    try {
+      const res = await api.clarifyDevTask({
+        description,
+        base_description: baseDescription.trim() || undefined,
+        attachment_paths: attachments.map((a) => a.path),
+        use_cloud: useCloud,
+      });
+      setClarified(res.requirement);
+      setClarifiedBy(res.model);
+      setConfirmed(false);
+    } catch (err) {
+      setResultMsg(err instanceof Error ? `✗ 釐清失敗：${err.message}` : "✗ 釐清失敗");
+    } finally {
+      setClarifying(false);
+    }
+  }
+
+  function submitBlockReason(): string | null {
+    if (!clarified.trim()) return "請先按「讓 AI 釐清需求」，確認它理解的內容";
+    if (!confirmed) return "請檢查上面釐清後的需求，確認無誤後勾選「我確認」";
+    return casesBlockReason();
+  }
+
   useEffect(() => {
     api.listDevTaskTools().then((res) => setTools(res.items)).catch(() => setTools([]));
     api.getOllamaModels().then((res) => setOllamaModels(res.models)).catch(() => setOllamaModels([]));
@@ -172,15 +211,11 @@ export default function DevTaskView() {
   }
 
   async function submit() {
-    // Only the (editable) existing requirements filled in: send them as the whole requirement.
-    const trimmed = description.trim() || baseDescription.trim();
-    if (!trimmed) {
-      setResultMsg("✗ 請先填需求描述");
-      return;
-    }
-    const problem = casesBlockReason();
+    // The confirmed, clarified requirement is the whole requirement (it already folds in the existing one).
+    const trimmed = clarified.trim();
+    const problem = submitBlockReason();
     if (problem) {
-      setResultMsg(`✗ 驗收案例不完整：${problem}`);
+      setResultMsg(`✗ ${problem}`);
       return;
     }
     setSubmitting(true);
@@ -190,6 +225,8 @@ export default function DevTaskView() {
       setResultMsg("✓ 已送出，寫入 factory-tools 的「📮 你的指示」，下次開互動 session 或巡邏時會處理。");
       setDescription("");
       setBaseDescription("");
+      setClarified("");
+      setConfirmed(false);
       setTestCases(initialCases());
       setCasesWaived(false);
       setWaivedReason("");
@@ -229,7 +266,8 @@ export default function DevTaskView() {
   function buildRequest(trimmed: string): DevTaskSubmitRequest {
     return {
         description: trimmed,
-        base_description: description.trim() ? baseDescription.trim() || undefined : undefined,
+        // The clarified requirement already includes the existing one.
+        base_description: undefined,
         test_cases: casesWaived ? [] : testCases.filter((c) => c.args.trim() || c.expected.trim() || (c.stdin ?? "").trim() || c.expect_fail).map((c) => ({ ...c, stdin: c.stdin?.trim() ? c.stdin : undefined })),
         cases_waived_reason: casesWaived ? waivedReason.trim() : undefined,
         reference_path: referencePath.trim() || undefined,
@@ -319,9 +357,11 @@ export default function DevTaskView() {
     const spec: DevTaskSpec = {
       version: 1,
       ...req,
-      description: baseDescription.trim()
-        ? `${baseDescription.trim()}\n\n【追加】${description.trim()}`.trim()
-        : description.trim(),
+      description: clarified.trim()
+        ? clarified.trim()
+        : baseDescription.trim()
+          ? `${baseDescription.trim()}\n\n【追加】${description.trim()}`.trim()
+          : description.trim(),
       base_description: undefined,
     };
     const blob = new Blob([JSON.stringify(spec, null, 2)], { type: "application/json" });
@@ -460,6 +500,41 @@ export default function DevTaskView() {
               <span style={{ textDecoration: "underline", marginLeft: 4 }}>點此選擇檔案</span>
             </label>
           </div>
+        </div>
+
+        <div style={{ marginBottom: 14, padding: 10, border: "1px solid var(--border, #444)", borderRadius: 6 }}>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <button onClick={clarify} disabled={clarifying || uploading || (!description.trim() && !baseDescription.trim() && !attachments.length)}>
+              {clarifying ? "釐清中…（本機模型可能要一兩分鐘）" : "🔍 讓 AI 釐清需求"}
+            </button>
+            <label style={{ fontSize: 12 }}>
+              <input type="checkbox" checked={useCloud} onChange={(e) => setUseCloud(e.target.checked)} />{" "}
+              使用雲端 Claude（較準，但截圖會送到外部）
+            </label>
+          </div>
+          <p className="muted" style={{ fontSize: 11, margin: "6px 0 0" }}>
+            預設用本機模型讀圖，圖片不會離開這台電腦。送出前一定要先釐清並確認。
+          </p>
+          {clarified && (
+            <div style={{ marginTop: 10 }}>
+              <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+                AI 理解的需求（{clarifiedBy}）— 請檢查、可直接修改，送出的就是這一份
+              </label>
+              <textarea
+                rows={12}
+                value={clarified}
+                onChange={(e) => {
+                  setClarified(e.target.value);
+                  setConfirmed(false);
+                }}
+                style={{ width: "100%", resize: "vertical" }}
+              />
+              <label style={{ fontSize: 12, display: "block", marginTop: 6 }}>
+                <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />{" "}
+                我確認這份需求正確（【待確認】的項目我已補充或不需要）
+              </label>
+            </div>
+          )}
         </div>
 
         <div className="filter-bar" style={{ marginBottom: 10 }}>
@@ -734,13 +809,13 @@ export default function DevTaskView() {
           </select>
         </div>
 
-        <button className="primary" onClick={submit} disabled={submitting || uploading || !!casesBlockReason()}>
+        <button className="primary" onClick={submit} disabled={submitting || uploading || !!submitBlockReason()}>
           {submitting ? "送出中…" : "送出"}
         </button>
 
-        {casesBlockReason() && (
+        {submitBlockReason() && (
           <p style={{ fontSize: 12, marginTop: 8, color: "#d9534f" }}>
-            ⚠ 目前無法送出 — 驗收案例不完整：{casesBlockReason()}
+            ⚠ 目前無法送出 — {submitBlockReason()}
           </p>
         )}
 

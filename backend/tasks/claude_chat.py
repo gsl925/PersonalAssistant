@@ -70,3 +70,28 @@ async def _run_claude_p(prompt: str, allowed_tools: str, timeout: float) -> dict
     if not answer:
         return {"ok": False, "error": "沒有收到回覆內容。"}
     return {"ok": True, "answer": answer}
+
+
+async def ask_claude_reading_files(prompt: str, dirs: list, timeout: float = 180.0) -> dict:
+    """Like :func:`ask_claude`, but Claude may Read files under *dirs* (e.g.
+    uploaded screenshots) — and nothing else: no web, no bash, no edits."""
+    args = ["claude", "-p", prompt, "--output-format", "text", "--no-session-persistence",
+            "--tools", "Read", "--allowedTools", "Read"]
+    for d in dict.fromkeys(str(x) for x in dirs):
+        args += ["--add-dir", d]
+
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {"ok": False, "error": "雲端釐清逾時，請稍後再試。"}
+    if proc.returncode != 0:
+        err = stderr.decode("utf-8", errors="replace").strip()
+        logger.error("claude -p (read files) failed (exit {}): {}", proc.returncode, err)
+        return {"ok": False, "error": err or f"claude -p 失敗（exit {proc.returncode}）"}
+    answer = stdout.decode("utf-8", errors="replace").strip()
+    return {"ok": True, "answer": answer} if answer else {"ok": False, "error": "沒有收到回覆內容。"}

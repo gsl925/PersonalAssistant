@@ -312,6 +312,18 @@ export const api = {
     return request(`/api/dev-tasks/spec/${encodeURIComponent(tool)}`);
   },
 
+  clarifyDevTask(body: {
+    description: string;
+    base_description?: string;
+    attachment_paths: string[];
+    use_cloud: boolean;
+  }): Promise<{ requirement: string; model: string }> {
+    return request(`/api/dev-tasks/clarify`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
   submitDevTask(body: DevTaskSubmitRequest): Promise<DevTaskSubmitResponse> {
     return request(`/api/dev-tasks/submit`, {
       method: "POST",
