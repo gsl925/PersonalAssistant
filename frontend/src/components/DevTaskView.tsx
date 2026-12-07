@@ -108,8 +108,8 @@ export default function DevTaskView() {
   const [newToolName, setNewToolName] = useState("");
   const [notify, setNotify] = useState<"default" | "none">("default");
 
-  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
-  const [attachmentPath, setAttachmentPath] = useState<string | null>(null);
+  // Several attachments are allowed; each is already uploaded (path = repo-relative).
+  const [attachments, setAttachments] = useState<{ name: string; path: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
@@ -151,27 +151,29 @@ export default function DevTaskView() {
   }, []);
 
   async function uploadFile(file: File) {
-    setAttachmentFile(file);
     setUploading(true);
     setResultMsg("");
     try {
       const res = await api.uploadDevTaskAttachment(file);
-      setAttachmentPath(res.relative_path);
+      setAttachments((prev) => [...prev, { name: file.name, path: res.relative_path }]);
     } catch (err) {
       setResultMsg(err instanceof Error ? `✗ 附件上傳失敗：${err.message}` : "✗ 附件上傳失敗");
-      setAttachmentFile(null);
     } finally {
       setUploading(false);
     }
   }
 
+  async function uploadFiles(files: FileList | File[]) {
+    for (const f of Array.from(files)) await uploadFile(f);
+  }
+
   function clearAttachment() {
-    setAttachmentFile(null);
-    setAttachmentPath(null);
+    setAttachments([]);
   }
 
   async function submit() {
-    const trimmed = description.trim();
+    // Only the (editable) existing requirements filled in: send them as the whole requirement.
+    const trimmed = description.trim() || baseDescription.trim();
     if (!trimmed) {
       setResultMsg("✗ 請先填需求描述");
       return;
@@ -227,11 +229,11 @@ export default function DevTaskView() {
   function buildRequest(trimmed: string): DevTaskSubmitRequest {
     return {
         description: trimmed,
-        base_description: baseDescription.trim() || undefined,
+        base_description: description.trim() ? baseDescription.trim() || undefined : undefined,
         test_cases: casesWaived ? [] : testCases.filter((c) => c.args.trim() || c.expected.trim() || (c.stdin ?? "").trim() || c.expect_fail).map((c) => ({ ...c, stdin: c.stdin?.trim() ? c.stdin : undefined })),
         cases_waived_reason: casesWaived ? waivedReason.trim() : undefined,
         reference_path: referencePath.trim() || undefined,
-        attachment_path: attachmentPath ?? undefined,
+        attachment_paths: attachments.length ? attachments.map((a) => a.path) : undefined,
         target_tool: targetTool || undefined,
         new_tool_name: newToolName.trim() || undefined,
         notify,
@@ -264,6 +266,8 @@ export default function DevTaskView() {
     setBaseDescription(spec.description ?? "");
     setDescription("");
     setReferencePath(spec.reference_path ?? "");
+    const paths = [...(spec.attachment_path ? [spec.attachment_path] : []), ...(spec.attachment_paths ?? [])];
+    setAttachments(paths.map((p) => ({ name: p.split("/").pop() ?? p, path: p })));
     setTaskType(spec.task_type ?? "");
     setExampleInput(spec.example_input ?? "");
     setExampleOutput(spec.example_output ?? "");
@@ -360,12 +364,17 @@ export default function DevTaskView() {
         {baseDescription && (
           <div style={{ marginBottom: 10 }}>
             <label style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
-              既有需求（沿用，不用重填）{" "}
+              既有需求（沿用，可直接修改）{" "}
               <button onClick={() => setBaseDescription("")} style={{ marginLeft: 6 }}>
                 清除
               </button>
             </label>
-            <textarea rows={3} readOnly value={baseDescription} style={{ width: "100%", resize: "vertical", opacity: 0.75 }} />
+            <textarea
+              rows={5}
+              value={baseDescription}
+              onChange={(e) => setBaseDescription(e.target.value)}
+              style={{ width: "100%", resize: "vertical" }}
+            />
           </div>
         )}
         <div style={{ marginBottom: 10 }}>
@@ -415,8 +424,7 @@ export default function DevTaskView() {
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
-              const file = e.dataTransfer.files?.[0];
-              if (file) uploadFile(file);
+              if (e.dataTransfer.files?.length) uploadFiles(e.dataTransfer.files);
             }}
             style={{
               border: `1px dashed ${dragOver ? "var(--accent, #4a9eff)" : "var(--border, #444)"}`,
@@ -426,28 +434,31 @@ export default function DevTaskView() {
               fontSize: 12,
             }}
           >
-            {attachmentFile ? (
-              <div>
-                📎 {attachmentFile.name}{" "}
-                {uploading ? "（上傳中…）" : attachmentPath ? "（已上傳）" : ""}
-                <button style={{ marginLeft: 8 }} onClick={clearAttachment}>
+            {attachments.map((a) => (
+              <div key={a.path} style={{ marginBottom: 4 }}>
+                📎 {a.name}
+                <button
+                  style={{ marginLeft: 8 }}
+                  onClick={() => setAttachments(attachments.filter((x) => x.path !== a.path))}
+                >
                   移除
                 </button>
               </div>
-            ) : (
-              <label style={{ cursor: "pointer" }}>
-                拖曳檔案到這裡，或
-                <input
-                  type="file"
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) uploadFile(file);
-                  }}
-                />
-                <span style={{ textDecoration: "underline", marginLeft: 4 }}>點此選擇檔案</span>
-              </label>
-            )}
+            ))}
+            {uploading && <div>上傳中…</div>}
+            <label style={{ cursor: "pointer" }}>
+              {attachments.length ? "再加更多檔案：" : "拖曳檔案到這裡，或"}
+              <input
+                type="file"
+                multiple
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  if (e.target.files?.length) uploadFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <span style={{ textDecoration: "underline", marginLeft: 4 }}>點此選擇檔案</span>
+            </label>
           </div>
         </div>
 

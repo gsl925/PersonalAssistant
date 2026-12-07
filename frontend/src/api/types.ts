@@ -268,6 +268,7 @@ export interface DevTaskSubmitRequest {
   cases_waived_reason?: string;
   reference_path?: string;
   attachment_path?: string;
+  attachment_paths?: string[];
   target_tool?: string;
   new_tool_name?: string;
   notify: "default" | "none";

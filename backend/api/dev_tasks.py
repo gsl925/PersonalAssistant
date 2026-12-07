@@ -117,6 +117,8 @@ class DevTaskSubmitRequest(BaseModel):
     cases_waived_reason: str | None = None
     reference_path: str | None = None
     attachment_path: str | None = None
+    # Several attachments (e.g. extra screenshots); merged with attachment_path below.
+    attachment_paths: list[str] = []
     target_tool: str | None = None
     new_tool_name: str | None = None
     notify: str = "default"  # "default" | "none"
@@ -262,6 +264,10 @@ async def submit_dev_task(body: DevTaskSubmitRequest, db: DbDep) -> DevTaskSubmi
     if reference_path:
         _validate_reference_path(reference_path)
 
+    # dev_agent takes one attachment string; several paths are joined with "、".
+    attachment_list = [p.strip() for p in [body.attachment_path or "", *body.attachment_paths] if p and p.strip()]
+    attachment_joined = "、".join(dict.fromkeys(attachment_list)) or None
+
     if body.target_tool:
         existing_tools = await crud.list_tools(db)
         if not any(t.name == body.target_tool for t in existing_tools):
@@ -289,7 +295,7 @@ async def submit_dev_task(body: DevTaskSubmitRequest, db: DbDep) -> DevTaskSubmi
         f"需求描述：{description}",
         f"任務類型：{body.task_type or '未指定'}",
         f"參考路徑：{reference_path or '無'}",
-        f"附件：{body.attachment_path or '無'}",
+        f"附件：{attachment_joined or '無'}",
         f"目標工具：{target_line}",
         f"範例輸入：{example_input or '無'}",
         f"範例輸出：{example_output or '無'}",
@@ -330,6 +336,7 @@ async def submit_dev_task(body: DevTaskSubmitRequest, db: DbDep) -> DevTaskSubmi
         "saved_at": datetime.now().isoformat(timespec="seconds"),
         "description": f"{base}\n\n【追加 {stamp}】{description}" if base else description,
         "reference_path": reference_path,
+        "attachment_paths": list(dict.fromkeys(attachment_list)),
         "task_type": body.task_type,
         "example_input": example_input,
         "example_output": example_output,
@@ -361,7 +368,7 @@ async def submit_dev_task(body: DevTaskSubmitRequest, db: DbDep) -> DevTaskSubmi
             target_tool_name=body.target_tool or None,
             new_tool_name=body.new_tool_name.strip() if body.new_tool_name else None,
             reference_path=reference_path,
-            attachment_path=body.attachment_path or None,
+            attachment_path=attachment_joined,
             task_type=body.task_type or None,
             example_input=example_input,
             example_output=example_output,
