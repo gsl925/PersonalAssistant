@@ -727,6 +727,12 @@ export default function DevTaskView() {
           {submitting ? "送出中…" : "送出"}
         </button>
 
+        {casesBlockReason() && (
+          <p style={{ fontSize: 12, marginTop: 8, color: "#d9534f" }}>
+            ⚠ 目前無法送出 — 驗收案例不完整：{casesBlockReason()}
+          </p>
+        )}
+
         {resultMsg && (
           <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>
             {resultMsg}
