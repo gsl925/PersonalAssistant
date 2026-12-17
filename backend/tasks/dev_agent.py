@@ -47,6 +47,89 @@ from backend.knowledge.db import async_session_maker
 from backend.tasks import acceptance, web_tools
 
 _DEFAULT_LOCAL_MODEL = "qwen3-coder:30b"
+# CJK text is ~1 token/char and the local model's context is 32768 tokens, so
+# several reads in one task must fit together, not just one.
+_READ_FILE_MAX_CHARS = 12000
+# Binary formats read_file must never feed to the model as raw bytes decoded
+# as text: the U+FFFD garbage tokenizes badly and three such attachments blew
+# past the 32768-token context (llama.cpp 400, 2026-12-17).
+_BINARY_SUFFIXES = {
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".zip", ".7z",
+    ".rar", ".gz", ".exe", ".dll", ".pptx", ".ppt", ".xls", ".doc", ".mp3",
+    ".mp4", ".wav", ".pyc", ".db", ".sqlite",
+}
+
+
+def _extract_xlsx_text(path: Path) -> str:
+    """Dump every sheet as tab-separated rows using only the stdlib (no openpyxl dep)."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    out: list[str] = []
+    with zipfile.ZipFile(path) as z:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall("m:si", ns):
+                shared.append("".join(t.text or "" for t in si.iter(f"{{{ns['m']}}}t")))
+        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        rels = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        targets = {r.get("Id"): r.get("Target") for r in rels}
+        for sheet in wb.find("m:sheets", ns):
+            target = targets.get(sheet.get(f"{{{rel_ns}}}id"), "")
+            sheet_path = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
+            if sheet_path not in z.namelist():
+                continue
+            out.append(f"## Sheet: {sheet.get('name')}")
+            sroot = ET.fromstring(z.read(sheet_path))
+            for row in sroot.iter(f"{{{ns['m']}}}row"):
+                cells: list[str] = []
+                for c in row.findall("m:c", ns):
+                    v = c.find("m:v", ns)
+                    if c.get("t") == "inlineStr":
+                        val = "".join(t.text or "" for t in c.iter(f"{{{ns['m']}}}t"))
+                    elif v is None or v.text is None:
+                        val = ""
+                    elif c.get("t") == "s":
+                        val = shared[int(v.text)]
+                    else:
+                        val = v.text
+                    cells.append(val)
+                if any(cells):
+                    out.append("\t".join(cells))
+    return "\n".join(out)
+
+
+def _extract_text(target: Path) -> str:
+    """Return model-safe text for `target`: parsed text for pdf/xlsx/docx, raw text
+    for text files, and an explicit 'cannot read' message for other binaries."""
+    suffix = target.suffix.lower()
+    if suffix == ".pdf":
+        import pypdf
+
+        reader = pypdf.PdfReader(str(target))
+        text = "\n".join((p.extract_text() or "") for p in reader.pages).strip()
+        return text or "(PDF has no extractable text — likely scanned images; cannot read it.)"
+    if suffix in (".xlsx", ".xlsm"):
+        return _extract_xlsx_text(target)
+    if suffix == ".docx":
+        import docx
+
+        return "\n".join(p.text for p in docx.Document(str(target)).paragraphs if p.text.strip())
+    if suffix in _BINARY_SUFFIXES:
+        return f"ERROR: '{target.name}' is a binary {suffix} file; read_file cannot read it."
+    raw = target.read_bytes()
+    if b"\x00" in raw[:4096]:
+        return f"ERROR: '{target.name}' looks like a binary file; read_file cannot read it."
+    return raw.decode("utf-8", errors="replace")
+
+
+# llama-swap.yaml gives qwen3-coder:30b `-c 32768`. Budget the prompt at ~70% of
+# that, leaving room for the reply (which may be a long write_file) and for the
+# estimator being a heuristic. Keep in sync if the yaml's -c changes.
+_CONTEXT_BUDGET_TOKENS = 22000
 _MAX_STEPS = 50  # includes the steps spent on acceptance-failure retries
 # Generous on purpose: a cold model swap on this machine (evicting whatever
 # else is currently loaded, e.g. qwen2.5-coder:32b, then loading
@@ -343,9 +426,12 @@ class _Sandbox:
         if not target.exists() or not target.is_file():
             return f"ERROR: '{path}' is not an existing file."
         try:
-            return target.read_text(encoding="utf-8", errors="replace")[:20000]
+            text = _extract_text(target)
         except Exception as exc:
             return f"ERROR reading '{path}': {exc}"
+        if len(text) > _READ_FILE_MAX_CHARS:
+            return text[:_READ_FILE_MAX_CHARS] + f"\n...[truncated, {len(text)} chars total]"
+        return text
 
     def write_file(self, path: str, content: str) -> str:
         target = self._resolve(path, for_write=True)
@@ -391,6 +477,66 @@ class _Sandbox:
         except Exception as exc:
             logger.exception("Tool '{}' raised unexpectedly", name)
             return f"ERROR: {exc}"
+
+
+def _estimate_tokens(text: str) -> int:
+    """Cheap, deliberately pessimistic token estimate (no tokenizer available):
+    CJK/fullwidth chars ~1 token each, everything else ~0.35 token/char."""
+    cjk = sum(1 for ch in text if ord(ch) >= 0x2E80)
+    return int(cjk + (len(text) - cjk) * 0.35) + 1
+
+
+def _message_tokens(msg: dict) -> int:
+    total = 8 + _estimate_tokens(msg.get("content") or "")
+    if msg.get("tool_calls"):
+        total += _estimate_tokens(json.dumps(msg["tool_calls"], ensure_ascii=False))
+    return total
+
+
+def _elide_stub(n_chars: int) -> str:
+    return (
+        f"[earlier tool result ({n_chars} chars) dropped to fit the context window — "
+        "call the tool again if you still need it]"
+    )
+
+
+def _compact_messages(messages: list[dict], budget: int, fixed_overhead: int = 0) -> int:
+    """Shrink `messages` in place until the estimated size <= budget. Returns
+    the number of messages changed. Order: (1) replace old tool results with a
+    stub, oldest first; (2) shrink old write_file contents in assistant
+    tool_calls; (3) last resort, truncate the newest tool result. The system
+    prompt and first user message are never touched."""
+    def used() -> int:
+        return fixed_overhead + sum(_message_tokens(m) for m in messages)
+
+    changed = 0
+    if used() <= budget:
+        return 0
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    for i in tool_idx[:-1]:  # keep the newest tool result for now
+        content = messages[i].get("content") or ""
+        if len(content) > 200:
+            messages[i]["content"] = _elide_stub(len(content))
+            changed += 1
+            if used() <= budget:
+                return changed
+    for m in messages[2:-1]:
+        for call in m.get("tool_calls") or []:
+            args = call.get("function", {}).get("arguments")
+            if isinstance(args, dict) and len(str(args.get("content", ""))) > 200:
+                args["content"] = f"[{len(args['content'])} chars written; dropped to save context]"
+                changed += 1
+        if changed and used() <= budget:
+            return changed
+    if tool_idx and used() > budget:
+        last = messages[tool_idx[-1]]
+        excess_tokens = used() - budget
+        content = last.get("content") or ""
+        keep = max(500, len(content) - int(excess_tokens * 3) - 200)
+        if keep < len(content):
+            last["content"] = content[:keep] + f"\n...[truncated from {len(content)} chars to fit the context window]"
+            changed += 1
+    return changed
 
 
 async def _call_local_chat(messages: list[dict], model_name: str) -> dict:
@@ -635,6 +781,12 @@ async def _run_agent_loop(
         if asyncio.get_event_loop().time() > deadline:
             raise TimeoutError(f"Exceeded {_MAX_TASK_SECONDS}s wall-clock budget after {step} step(s).")
 
+        n_changed = _compact_messages(
+            messages, _CONTEXT_BUDGET_TOKENS, _estimate_tokens(json.dumps(_tools_schema(), ensure_ascii=False))
+        )
+        if n_changed:
+            logger.info("dev_agent step {}: compacted {} message(s) to stay under context budget", step, n_changed)
+
         try:
             message = await _call_local_chat(messages, model_name)
         except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
@@ -682,7 +834,6 @@ async def _run_agent_loop(
             name = fn.get("name", "")
             args = fn.get("arguments", {})
             if isinstance(args, str):
-                import json
                 try:
                     args = json.loads(args)
                 except Exception:
@@ -700,7 +851,60 @@ async def _run_agent_loop(
     raise TimeoutError(f"Exceeded {_MAX_STEPS} tool-call steps without finishing.")
 
 
-async def run_dev_agent_task(
+async def _notify_failure(project_name: str, model_name: str, kind: str, detail: str, task_description: str) -> None:
+    """Failures must never be silent: the task runs fire-and-forget, so the UI
+    has no other way to learn it died. Sends Telegram (regardless of the form's
+    notify flag, which only governs the success report) and drops a Dashboard
+    todo. Each channel is best-effort and independent."""
+    from backend.tasks.project_sync import _send_relay
+
+    short_task = task_description.strip().replace("\n", " ")[:80]
+    text = (
+        f"❌ dev-agent（{model_name}）{kind}：{project_name}\n"
+        f"需求：{short_task}\n原因：{detail[:600]}"
+    )
+    try:
+        await _send_relay(text)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to send dev-agent failure notification: {}", exc)
+    try:
+        async with async_session_maker() as db:
+            await crud.create_todo(
+                db,
+                content=f"dev-agent {kind}（{project_name}）：{short_task} — {detail[:200]}",
+                source="dev_agent",
+                raw_input=detail[:2000],
+            )
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to create dev-agent failure todo: {}", exc)
+
+
+async def run_dev_agent_task(**kwargs) -> dict:
+    """Public entry point (same keyword args as _run_dev_agent_task_inner).
+    Backstop so ANY failure — including ones outside the agent loop, like
+    review/build/DB errors — reaches the user instead of dying inside the
+    fire-and-forget asyncio task."""
+    try:
+        result = await _run_dev_agent_task_inner(**kwargs)
+    except Exception as exc:
+        logger.exception("dev_agent task crashed for '{}'", kwargs.get("project_name"))
+        await _notify_failure(
+            kwargs.get("project_name", "?"), kwargs.get("local_model") or _DEFAULT_LOCAL_MODEL,
+            "執行崩潰", str(exc) or type(exc).__name__, kwargs.get("task_description", ""),
+        )
+        return {"status": "crashed", "error": str(exc)}
+    if result.get("status") in ("aborted", "no_changes"):
+        kind = "自動執行失敗" if result["status"] == "aborted" else "完成但沒有任何檔案變更"
+        detail = result.get("error") or result.get("summary") or "（沒有更多資訊）"
+        await _notify_failure(
+            kwargs.get("project_name", "?"), kwargs.get("local_model") or _DEFAULT_LOCAL_MODEL,
+            kind, str(detail), kwargs.get("task_description", ""),
+        )
+    return result
+
+
+async def _run_dev_agent_task_inner(
     *,
     project_name: str,
     task_description: str,
